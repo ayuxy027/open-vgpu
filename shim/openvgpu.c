@@ -63,6 +63,7 @@ struct shreg { uint32_t magic, nslot; uint64_t limit; struct shslot s[NSLOT]; };
 #define SHMAGIC 0x6f766770
 static struct shreg *shr;
 static int shr_fd = -1, shr_me = -1;
+static pthread_mutex_t shr_mu = PTHREAD_MUTEX_INITIALIZER; /* flock does not exclude threads sharing shr_fd */
 
 typedef void *(*dlsym_t)(void *, const char *);
 HID __attribute__((used)) void *vgpu_real_dlsym = NULL;
@@ -86,6 +87,7 @@ static pthread_once_t once = PTHREAD_ONCE_INIT;
     X(cuMemMap, "cuMemMap", 0, 0)                                                                                    \
     X(cuMemUnmap, "cuMemUnmap", 0, 0)                                                                                \
     X(cuMemRetainAllocationHandle, "cuMemRetainAllocationHandle", 0, 0)                                              \
+    X(cuDevicePrimaryCtxReset_v2, "cuDevicePrimaryCtxReset", 11000, 0)                                              \
     X(cuMemGetInfo_v2, "cuMemGetInfo", 3020, 0)                                                                      \
     X(cuDeviceTotalMem_v2, "cuDeviceTotalMem", 3020, 0)                                                              \
     X(cuGetProcAddress, "cuGetProcAddress", 0, 0)                                                                    \
@@ -230,11 +232,13 @@ static int take_room(int dev, uint64_t n, const char *what) {
     uint64_t lim = limit_for(dev);
     int ok = 1;
     if (shr) {
+        pthread_mutex_lock(&shr_mu);
         flock(shr_fd, LOCK_EX);
         int me = my_slot();
         if (me < 0 || (lim && reserve_b + shared_sum(dev, 1) + n > lim)) ok = 0;
         else __atomic_fetch_add(&shr->s[me].used[dev], n, __ATOMIC_ACQ_REL);
         flock(shr_fd, LOCK_UN);
+        pthread_mutex_unlock(&shr_mu);
     } else {
         uint64_t cur = LOAD(used_b[dev]);
         do {
@@ -402,7 +406,8 @@ static void unref_locked(CUmemHandle h) {
 VIS CUresult cuMemCreate(CUmemHandle *h, size_t n, const void *prop, unsigned long long flags) {
     init(); NEED(F_cuMemCreate);
     const int *loc = prop ? (const int *)((const char *)prop + 8) : NULL;
-    int dev = loc && loc[0] == LOC_DEVICE ? loc[1] : cur_dev();
+    if (loc && loc[0] != LOC_DEVICE) return ((create_fn)real(F_cuMemCreate))(h, n, prop, flags); /* host memory */
+    int dev = loc ? loc[1] : cur_dev();
     if (!take_room(dev, n, "cuMemCreate")) return CUDA_ERROR_OUT_OF_MEMORY;
     CUresult r = ((create_fn)real(F_cuMemCreate))(h, n, prop, flags);
     if (r != CUDA_SUCCESS) { give_room(dev, n); return r; }
@@ -435,7 +440,13 @@ VIS CUresult cuMemUnmap(CUdeviceptr p, size_t n) {
     if (r == CUDA_SUCCESS) {
         struct ent m;
         pthread_mutex_lock(&mu);
-        if (drop(t_map, p, &m)) unref_locked(m.aux);
+        CUdeviceptr a = p;
+        while (a < p + n && drop(t_map, a, &m)) { unref_locked(m.aux); a += m.size; }
+        for (int b = 0; a < p + n && b < NB; b++)          /* rare: an untracked mapping left a gap */
+            for (struct ent *e = t_map[b], *next; e; e = next) {
+                next = e->next;
+                if (e->key >= p && e->key < p + n && drop(t_map, e->key, &m)) unref_locked(m.aux);
+            }
         pthread_mutex_unlock(&mu);
     }
     return r;
@@ -448,6 +459,28 @@ VIS CUresult cuMemRetainAllocationHandle(CUmemHandle *h, void *addr) {
         pthread_mutex_lock(&mu);
         struct ent *e = find(t_handle, *h);
         if (e) e->refs++;
+        pthread_mutex_unlock(&mu);
+    }
+    return r;
+}
+
+/* A primary context reset frees the device's ordinary allocations. VMM handles survive it (checked on a T4).
+ * ponytail: also drops pointers from other contexts on the same device; track the context if that matters. */
+typedef CUresult (*reset_fn)(CUdevice);
+
+VIS CUresult cuDevicePrimaryCtxReset_v2(CUdevice dev) {
+    init(); NEED(F_cuDevicePrimaryCtxReset_v2);
+    CUresult r = ((reset_fn)real(F_cuDevicePrimaryCtxReset_v2))(dev);
+    if (r == CUDA_SUCCESS) {
+        pthread_mutex_lock(&mu);
+        for (int b = 0; b < NB; b++)
+            for (struct ent **pp = &t_ptr[b]; *pp;) {
+                struct ent *e = *pp;
+                if (e->dev != dev) { pp = &e->next; continue; }
+                *pp = e->next;
+                give_room(dev, e->size);
+                free_ent(e);
+            }
         pthread_mutex_unlock(&mu);
     }
     return r;
@@ -606,6 +639,14 @@ VIS void *dlsym(void *h, const char *sym) {
 static void after_fork_child(void) {
     shr_me = -1;
     for (int d = 0; d < MAXDEV; d++) used_b[d] = 0;
+    pthread_mutex_init(&shr_mu, NULL);
+    /* flock locks belong to the open file description, which fork shares: reopen so the lock excludes the parent. */
+    if (shr_fd >= 0) {
+        char me[32];
+        snprintf(me, sizeof me, "/proc/self/fd/%d", shr_fd);
+        int fd = open(me, O_RDWR | O_CLOEXEC);
+        if (fd >= 0) { close(shr_fd); shr_fd = fd; }
+    }
 }
 
 #define ROW(n, b, v, p) {#n, b, v, p, (void *)n, 0},
