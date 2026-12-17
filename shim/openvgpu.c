@@ -51,7 +51,7 @@ typedef struct { unsigned int version; unsigned long long total, reserved, free,
 static uint64_t limit_b, reserve_b;
 static uint64_t dev_limit_b[MAXDEV];
 static int log_lvl;
-static uint64_t used_b[MAXDEV], peak_b[MAXDEV];
+static uint64_t used_b[MAXDEV];
 
 static inline uint64_t limit_for(int dev) {
     if (dev < 0 || dev >= MAXDEV) dev = 0;
@@ -68,9 +68,6 @@ typedef void *(*dlsym_t)(void *, const char *);
 HID __attribute__((used)) void *vgpu_real_dlsym = NULL;
 static pthread_once_t once = PTHREAD_ONCE_INIT;
 
-enum { N_CALL, N_DENY, N_DLSYM, N_GETPROC, N_GETPROC_ID, N_GETPROC_NAME, N_REAL_DIFF, N_STAT };
-static uint64_t gstat[N_STAT];
-#define BUMP(x) __atomic_fetch_add(&(x), 1, __ATOMIC_RELAXED)
 #define LOAD(x) __atomic_load_n(&(x), __ATOMIC_ACQUIRE)
 
 #define HOOKS(X)                                                                                                     \
@@ -99,7 +96,7 @@ static uint64_t gstat[N_STAT];
 #define ENUM(n, b, v, p) F_##n,
 enum { HOOKS(ENUM) F_cuCtxGetDevice, F_nvmlDeviceGetIndex, F_N };
 
-struct fn { const char *name, *base; int minver, ptsz; void *hook; void *real; uint64_t calls; };
+struct fn { const char *name, *base; int minver, ptsz; void *hook; void *real; };
 static struct fn F[F_N];
 
 static void vlog(int lvl, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
@@ -168,8 +165,7 @@ static void *real(int i) {
 static void set_real(int i, void *p) {
     if (!p || is_hook(p)) return;
     void *was = NULL;
-    if (!__atomic_compare_exchange_n(&F[i].real, &was, p, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) && was != p)
-        BUMP(gstat[N_REAL_DIFF]);
+    __atomic_compare_exchange_n(&F[i].real, &was, p, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
 }
 
 /* Shared container memory cap region (VGPU_SHARED) */
@@ -229,11 +225,6 @@ static uint64_t vused(int dev) {
     return reserve_b + (shr ? shared_sum(dev, 0) : LOAD(used_b[dev]));
 }
 
-static void bump_peak(int dev) {
-    uint64_t u = vused(dev), p = LOAD(peak_b[dev]);
-    while (u > p && !__atomic_compare_exchange_n(&peak_b[dev], &p, u, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
-}
-
 static int take_room(int dev, uint64_t n, const char *what) {
     if (dev < 0 || dev >= MAXDEV) dev = 0;
     uint64_t lim = limit_for(dev);
@@ -251,12 +242,10 @@ static int take_room(int dev, uint64_t n, const char *what) {
         } while (!__atomic_compare_exchange_n(&used_b[dev], &cur, cur + n, 1, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED));
     }
     if (!ok) {
-        BUMP(gstat[N_DENY]);
         vlog(1, "%s of %llu MiB refused on device %d: %llu of %llu MiB used", what, (unsigned long long)(n >> 20), dev,
              (unsigned long long)(vused(dev) >> 20), (unsigned long long)(lim >> 20));
         return 0;
     }
-    bump_peak(dev);
     return 1;
 }
 
@@ -320,11 +309,10 @@ static int drop(struct ent **t, uint64_t k, struct ent *out) {
     return 0;
 }
 
-static void note(int i) { BUMP(F[i].calls); BUMP(gstat[N_CALL]); }
 #define NEED(IDX) if (!real(IDX)) return CUDA_ERROR_NOT_INITIALIZED
 
 #define ALLOC_BODY(IDX, DEV, SIZE, PTR, CALL)                                                                        \
-    init(); note(IDX); NEED(IDX);                                                                                    \
+    init(); NEED(IDX);                                                                                               \
     int dev_ = (DEV); uint64_t n_ = (SIZE);                                                                          \
     if (!take_room(dev_, n_, F[IDX].name)) return CUDA_ERROR_OUT_OF_MEMORY;                                          \
     CUresult r_ = (CALL);                                                                                            \
@@ -362,7 +350,7 @@ VIS CUresult cuMemAllocFromPoolAsync_ptsz(CUdeviceptr *p, size_t n, CUpool pool,
 }
 
 VIS CUresult cuMemAllocPitch_v2(CUdeviceptr *p, size_t *pitch, size_t w, size_t h, unsigned elem) {
-    init(); note(F_cuMemAllocPitch_v2); NEED(F_cuMemAllocPitch_v2);
+    init(); NEED(F_cuMemAllocPitch_v2);
     int dev = cur_dev();
     uint64_t guess = (uint64_t)((w + 511) & ~(size_t)511) * h;
     if (!take_room(dev, guess, "cuMemAllocPitch_v2")) return CUDA_ERROR_OUT_OF_MEMORY;
@@ -380,7 +368,7 @@ VIS CUresult cuMemAllocPitch_v2(CUdeviceptr *p, size_t *pitch, size_t w, size_t 
 }
 
 static CUresult free_common(int idx, CUdeviceptr p, CUstream s) {
-    init(); note(idx); NEED(idx);
+    init(); NEED(idx);
     struct ent e;
     pthread_mutex_lock(&mu);
     int had = p && drop(t_ptr, p, &e);
@@ -412,7 +400,7 @@ static void unref_locked(CUmemHandle h) {
 }
 
 VIS CUresult cuMemCreate(CUmemHandle *h, size_t n, const void *prop, unsigned long long flags) {
-    init(); note(F_cuMemCreate); NEED(F_cuMemCreate);
+    init(); NEED(F_cuMemCreate);
     const int *loc = prop ? (const int *)((const char *)prop + 8) : NULL;
     int dev = loc && loc[0] == LOC_DEVICE ? loc[1] : cur_dev();
     if (!take_room(dev, n, "cuMemCreate")) return CUDA_ERROR_OUT_OF_MEMORY;
@@ -423,14 +411,14 @@ VIS CUresult cuMemCreate(CUmemHandle *h, size_t n, const void *prop, unsigned lo
 }
 
 VIS CUresult cuMemRelease(CUmemHandle h) {
-    init(); note(F_cuMemRelease); NEED(F_cuMemRelease);
+    init(); NEED(F_cuMemRelease);
     CUresult r = ((release_fn)real(F_cuMemRelease))(h);
     if (r == CUDA_SUCCESS) { pthread_mutex_lock(&mu); unref_locked(h); pthread_mutex_unlock(&mu); }
     return r;
 }
 
 VIS CUresult cuMemMap(CUdeviceptr p, size_t n, size_t off, CUmemHandle h, unsigned long long flags) {
-    init(); note(F_cuMemMap); NEED(F_cuMemMap);
+    init(); NEED(F_cuMemMap);
     CUresult r = ((map_fn)real(F_cuMemMap))(p, n, off, h, flags);
     if (r == CUDA_SUCCESS) {
         pthread_mutex_lock(&mu);
@@ -442,7 +430,7 @@ VIS CUresult cuMemMap(CUdeviceptr p, size_t n, size_t off, CUmemHandle h, unsign
 }
 
 VIS CUresult cuMemUnmap(CUdeviceptr p, size_t n) {
-    init(); note(F_cuMemUnmap); NEED(F_cuMemUnmap);
+    init(); NEED(F_cuMemUnmap);
     CUresult r = ((unmap_fn)real(F_cuMemUnmap))(p, n);
     if (r == CUDA_SUCCESS) {
         struct ent m;
@@ -454,7 +442,7 @@ VIS CUresult cuMemUnmap(CUdeviceptr p, size_t n) {
 }
 
 VIS CUresult cuMemRetainAllocationHandle(CUmemHandle *h, void *addr) {
-    init(); note(F_cuMemRetainAllocationHandle); NEED(F_cuMemRetainAllocationHandle);
+    init(); NEED(F_cuMemRetainAllocationHandle);
     CUresult r = ((retain_fn)real(F_cuMemRetainAllocationHandle))(h, addr);
     if (r == CUDA_SUCCESS) {
         pthread_mutex_lock(&mu);
@@ -485,7 +473,7 @@ typedef nvmlReturn_t (*nvml_mem2_fn)(nvmlDevice_t, nvmlMemory_v2_t *);
 typedef nvmlReturn_t (*nvml_idx_fn)(nvmlDevice_t, unsigned *);
 
 VIS CUresult cuMemGetInfo_v2(size_t *fre, size_t *tot) {
-    init(); note(F_cuMemGetInfo_v2); NEED(F_cuMemGetInfo_v2);
+    init(); NEED(F_cuMemGetInfo_v2);
     CUresult r = ((meminfo_fn)real(F_cuMemGetInfo_v2))(fre, tot);
     if (r == CUDA_SUCCESS && fre && tot) {
         uint64_t t = *tot, f = *fre;
@@ -496,7 +484,7 @@ VIS CUresult cuMemGetInfo_v2(size_t *fre, size_t *tot) {
 }
 
 VIS CUresult cuDeviceTotalMem_v2(size_t *bytes, CUdevice dev) {
-    init(); note(F_cuDeviceTotalMem_v2); NEED(F_cuDeviceTotalMem_v2);
+    init(); NEED(F_cuDeviceTotalMem_v2);
     CUresult r = ((totmem_fn)real(F_cuDeviceTotalMem_v2))(bytes, dev);
     uint64_t lim = limit_for(dev);
     if (r == CUDA_SUCCESS && bytes && lim && lim < *bytes) *bytes = (size_t)lim;
@@ -510,7 +498,7 @@ static int nvml_dev(nvmlDevice_t d) {
 }
 
 VIS nvmlReturn_t nvmlDeviceGetMemoryInfo(nvmlDevice_t d, nvmlMemory_t *m) {
-    init(); note(F_nvmlDeviceGetMemoryInfo);
+    init();
     nvml_mem_fn f = real(F_nvmlDeviceGetMemoryInfo);
     if (!f) return 12;
     nvmlReturn_t r = f(d, m);
@@ -526,7 +514,7 @@ VIS nvmlReturn_t nvmlDeviceGetMemoryInfo(nvmlDevice_t d, nvmlMemory_t *m) {
 }
 
 VIS nvmlReturn_t nvmlDeviceGetMemoryInfo_v2(nvmlDevice_t d, nvmlMemory_v2_t *m) {
-    init(); note(F_nvmlDeviceGetMemoryInfo_v2);
+    init();
     nvml_mem2_fn f = real(F_nvmlDeviceGetMemoryInfo_v2);
     if (!f) return 12;
     nvmlReturn_t r = f(d, m);
@@ -549,7 +537,6 @@ static CUresult swap_proc(const char *sym, void **pfn, int ver, cuuint64_t flags
         if (!F[i].hook || !F[i].base[0]) continue;
         if (real(i) == p) {
             *pfn = F[i].hook;
-            BUMP(gstat[N_GETPROC]); BUMP(gstat[N_GETPROC_ID]);
             return r;
         }
     }
@@ -560,7 +547,6 @@ static CUresult swap_proc(const char *sym, void **pfn, int ver, cuuint64_t flags
             if (!strcmp(F[i].base, sym) && F[i].ptsz == ptsz && ver >= F[i].minver) {
                 set_real(i, p);
                 *pfn = F[i].hook;
-                BUMP(gstat[N_GETPROC]); BUMP(gstat[N_GETPROC_NAME]);
                 return r;
             }
         }
@@ -572,13 +558,13 @@ typedef CUresult (*getproc_fn)(const char *, void **, int, cuuint64_t);
 typedef CUresult (*getproc2_fn)(const char *, void **, int, cuuint64_t, void *);
 
 VIS CUresult cuGetProcAddress(const char *sym, void **pfn, int ver, cuuint64_t flags) {
-    init(); note(F_cuGetProcAddress);
+    init();
     getproc_fn f = real(F_cuGetProcAddress);
     return swap_proc(sym, pfn, ver, flags, f ? f(sym, pfn, ver, flags) : 500);
 }
 
 VIS CUresult cuGetProcAddress_v2(const char *sym, void **pfn, int ver, cuuint64_t flags, void *status) {
-    init(); note(F_cuGetProcAddress_v2);
+    init();
     getproc2_fn f = real(F_cuGetProcAddress_v2);
     return swap_proc(sym, pfn, ver, flags, f ? f(sym, pfn, ver, flags, status) : 500);
 }
@@ -591,7 +577,6 @@ HID __attribute__((used)) void *vgpu_dlsym_dispatch(void *h, const char *sym) {
     for (int i = 0; i < F_N; i++)
         if (F[i].hook && !strcmp(F[i].name, sym)) {
             set_real(i, p);
-            BUMP(gstat[N_DLSYM]);
             return F[i].hook;
         }
     return p;
@@ -623,8 +608,8 @@ static void after_fork_child(void) {
     for (int d = 0; d < MAXDEV; d++) used_b[d] = 0;
 }
 
-#define ROW(n, b, v, p) {#n, b, v, p, (void *)n, 0, 0},
-static struct fn F[F_N] = {HOOKS(ROW){"cuCtxGetDevice", "", 0, 0, 0, 0, 0}, {"nvmlDeviceGetIndex", "", 0, 0, 0, 0, 0}};
+#define ROW(n, b, v, p) {#n, b, v, p, (void *)n, 0},
+static struct fn F[F_N] = {HOOKS(ROW){"cuCtxGetDevice", "", 0, 0, 0, 0}, {"nvmlDeviceGetIndex", "", 0, 0, 0, 0}};
 
 static void real_init(void) {
     const char *e;
