@@ -93,8 +93,29 @@ func TestWebhookStripsLoaderHijackEnvVars(t *testing.T) {
 			t.Fatalf("dangerous env %q survived webhook sanitization: %s", banned, patch)
 		}
 	}
-	if !strings.Contains(patch, "APP_MODE") || !strings.Contains(patch, DefaultContainerShimPath) {
-		t.Fatalf("expected APP_MODE and trusted LD_PRELOAD in patch: %s", patch)
+	if !strings.Contains(patch, DefaultContainerShimPath) {
+		t.Fatalf("expected trusted LD_PRELOAD in patch: %s", patch)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(podRaw, &doc); err != nil {
+		t.Fatalf("decode pod doc: %v", err)
+	}
+	applyPatch(t, doc, resp.Response.Patch)
+	envEntries := doc["spec"].(map[string]any)["containers"].([]any)[0].(map[string]any)["env"].([]any)
+	envByName := map[string]string{}
+	for _, rawEntry := range envEntries {
+		entry := rawEntry.(map[string]any)
+		name, _ := entry["name"].(string)
+		val, _ := entry["value"].(string)
+		envByName[name] = val
+	}
+	for _, stripped := range []string{"LD_AUDIT", "CUDA_INJECTION64_PATH", "NV_COMPUTE_SANITIZER_LOCAL_CONNECTION_OVERRIDE"} {
+		if _, exists := envByName[stripped]; exists {
+			t.Fatalf("dangerous env %q survived in mutated container env: %+v", stripped, envByName)
+		}
+	}
+	if envByName["APP_MODE"] != "production" || envByName["LD_PRELOAD"] != DefaultContainerShimPath {
+		t.Fatalf("expected APP_MODE=production and trusted LD_PRELOAD, got %+v", envByName)
 	}
 }
 
@@ -258,5 +279,44 @@ func TestWebhookHardenedAnnotationInjectsContainerSecurityContext(t *testing.T) 
 	seccomp1, _ := paths["/spec/containers/1/securityContext/seccompProfile"].(map[string]any)
 	if seccomp1["type"] != "RuntimeDefault" {
 		t.Fatalf("expected partial securityContext on container 1 to get seccompProfile RuntimeDefault: %+v", ops)
+	}
+
+	// Hardened pods without webhook gpumem/vgpu quotas (including plain pods or device-plugin slice pods)
+	// must still get HardenedPodAnnotation hostPath checks and securityContext hardening enforced.
+	for _, limits := range []map[string]string{
+		nil,
+		{"open-vgpu.ai/gpu": "1"},
+	} {
+		slicePod := map[string]any{
+			"metadata": map[string]any{
+				"uid":         "uid-hardened-slice",
+				"name":        "hardened-slice",
+				"annotations": map[string]string{HardenedPodAnnotation: "true"},
+			},
+			"spec": map[string]any{
+				"containers": []map[string]any{
+					{
+						"name":      "worker",
+						"image":     "vllm/vllm-openai:latest",
+						"resources": map[string]any{"limits": limits},
+					},
+				},
+			},
+		}
+		sliceRaw, _ := json.Marshal(slicePod)
+		sliceRev, _ := json.Marshal(AdmissionReviewV1{
+			APIVersion: "admission.k8s.io/v1",
+			Kind:       "AdmissionReview",
+			Request:    &AdmissionRequestV1{UID: "req-hardened-slice", Object: sliceRaw},
+		})
+		recSlice := httptest.NewRecorder()
+		handler.ServeHTTP(recSlice, httptest.NewRequest(http.MethodPost, "/mutate-pods", bytes.NewReader(sliceRev)))
+		var respSlice AdmissionReviewV1
+		if err := json.Unmarshal(recSlice.Body.Bytes(), &respSlice); err != nil || respSlice.Response == nil || !respSlice.Response.Allowed {
+			t.Fatalf("limits=%v: expected allowed hardened response, got err=%v resp=%+v", limits, err, respSlice.Response)
+		}
+		if !strings.Contains(string(respSlice.Response.Patch), "/spec/containers/0/securityContext") {
+			t.Fatalf("limits=%v: expected securityContext patch on hardened pod, got %q", limits, string(respSlice.Response.Patch))
+		}
 	}
 }
